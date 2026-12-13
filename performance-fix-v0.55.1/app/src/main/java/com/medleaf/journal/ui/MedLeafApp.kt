@@ -95,10 +95,15 @@ private enum class Destination(val route: String, val label: String) {
 }
 private enum class ReviewView(val label: String) { DETAILS("Details"), TILES("Tiles"), LIST("List") }
 private val bundledReportedProducts by lazy { OfflineCatalogue.products() }
-private fun Review.reportedTerpNames(): List<String> =
-    CatalogueSearch.exact(bundledReportedProducts, strainName, brand, cultivator)?.terpeneList()?.takeIf { it.isNotEmpty() }
-        ?: StrainReferences.exact(strainName)?.commonTerpenes?.takeIf { it.isNotEmpty() }
-        ?: terpenes.split(",").map(String::trim).filter(String::isNotBlank)
+internal fun Review.savedNames() = terpenes.split(',', ';', '•').map(String::trim).filter(String::isNotBlank).distinctBy { it.lowercase() }
+private val referenceCache = android.util.LruCache<Triple<String,String,String>,List<String>>(512)
+internal fun Review.reportedTerpNames(): List<String> {
+    val saved = savedNames()
+    if (saved.isNotEmpty()) return saved
+    val key = Triple(strainName, brand, cultivator)
+    return referenceCache.get(key) ?: (CatalogueSearch.exact(bundledReportedProducts, strainName, brand, cultivator)?.terpeneList()?.takeIf { it.isNotEmpty() }
+        ?: StrainReferences.exact(strainName)?.commonTerpenes.orEmpty()).distinctBy { it.lowercase() }.also { referenceCache.put(key,it) }
+}
 private fun terpReviews(reviews: List<Review>, terpene: String) = reviews.filter { review -> review.reportedTerpNames().any { it.equals(terpene, true) } }
 private fun scoreTone(score: Int): Color = when {
     score >= 8 -> Color(0xFF4F674C)
@@ -405,7 +410,7 @@ private fun MedLeafAppContent(appTheme: AppTheme, onThemeChange: (AppTheme) -> U
     ) { padding ->
         NavHost(nav, startDestination = Destination.JOURNAL.route, Modifier.padding(padding)) {
             composable(Destination.JOURNAL.route) { JournalScreen(vm, reviewsGrid, onOpen = { nav.navigate("review/$it") }, onDiscover = { nav.navigate("discover") }, onAdd = { nav.navigate("add-review") }, onInsights = { nav.navigate("insights") }, onTerp = { selectedTerp = it }) }
-            composable(Destination.GENETICS.route) { GeneticsScreen(vm, onOpenReview = { nav.navigate("review/$it") }) }
+            composable(Destination.GENETICS.route) { GeneticsScreen(vm, onTerp = { selectedTerp = it }, onOpenReview = { nav.navigate("review/$it") }) }
             composable(Destination.COMMUNITY.route) { CommunityScreen(vm, onOpen = { nav.navigate("review/$it") }) }
             composable(Destination.DIARY.route) { DiaryScreen(vm) }
             composable("add-review") { ReviewEditor(catalogue = catalogue, rememberedCompanies = reviews.flatMap { listOf(it.brand, it.cultivator) }, onlineResults = vm.onlineCatalogueResults, onlineSearching = vm.onlineCatalogueSearching, onlineError = vm.onlineCatalogueError, onlineQuery = vm.onlineCatalogueQuery, onlineCompleted = vm.onlineCatalogueCompleted, onOnlineSearch = vm::searchOnlineCatalogue, onCacheProduct = vm::cacheCatalogueProduct, onSave = { vm.save(it) { nav.popBackStack() } }, onCancel = { nav.popBackStack() }) }
@@ -460,7 +465,7 @@ private fun MedLeafAppContent(appTheme: AppTheme, onThemeChange: (AppTheme) -> U
     var sortOpen by remember { mutableStateOf(false) }
     var view by remember { mutableStateOf(ReviewView.DETAILS) }
     var viewOpen by remember { mutableStateOf(false) }
-    val filtered = reviews.filter { (!favouritesOnly || it.isFavourite) && (query.isBlank() || listOf(it.strainName, it.brand, it.terpenes, it.effects, it.helpedSymptoms).any { text -> text.contains(query, true) }) }
+    val filtered = remember(reviews,query,favouritesOnly) { reviews.filter { (!favouritesOnly || it.isFavourite) && (query.isBlank() || it.matchesQuery(query,it.reportedTerpNames())) } }
     val shown = when (sort) {
         "Highest rating" -> filtered.sortedByDescending { it.overallRating }
         "Lowest rating" -> filtered.sortedBy { it.overallRating }
@@ -468,41 +473,29 @@ private fun MedLeafAppContent(appTheme: AppTheme, onThemeChange: (AppTheme) -> U
         "Name A–Z" -> filtered.sortedBy { it.strainName.lowercase() }
         "Highest THC" -> filtered.sortedByDescending { it.thcPercent ?: -1.0 }
         "Highest CBD" -> filtered.sortedByDescending { it.cbdPercent ?: -1.0 }
-        "Dominant terpene" -> filtered.sortedBy { it.reportedTerpNames().firstOrNull().orEmpty() }
-        "Cultivator" -> filtered.sortedBy { it.brand.lowercase() }
+        "Lowest £/g" -> filtered.sortedBy { it.unitCost() ?: Double.POSITIVE_INFINITY }
+        "First terpene" -> filtered.sortedBy { it.reportedTerpNames().firstOrNull().orEmpty() }
+        "Cultivator" -> filtered.sortedBy { it.effectiveCultivator().lowercase() }
         else -> filtered.sortedByDescending { it.reviewDate }
     }
     LazyVerticalGrid(columns = GridCells.Fixed(if (view == ReviewView.TILES) 2 else 1), state = gridState, modifier = Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 96.dp)) {
       item(key = "intro", span = { GridItemSpan(maxLineSpan) }) { Column {
-        Spacer(Modifier.height(14.dp))
-        Text("My Reviews", style = MaterialTheme.typography.headlineLarge.copy(fontSize = 27.sp, lineHeight = 33.sp))
-        Text(if (reviews.isEmpty()) "A record of what genuinely works for you" else "${reviews.size} reviews · ${reviews.map { it.strainName.lowercase() }.distinct().size} strains", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        ElevatedCard(onClick = onInsights, modifier = Modifier.fillMaxWidth().padding(top = 9.dp), colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = .86f))) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 11.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Image(painterResource(R.drawable.terpfolio_leaf), null, Modifier.size(26.dp)); Spacer(Modifier.width(9.dp))
-                Column(Modifier.weight(1f)) {
-                    Text("Your Terp Profile", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.tertiary)
-                    Text(profileHeadline(reviews), fontSize = 11.sp, lineHeight = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
-                }
-                Icon(Icons.Default.ChevronRight, null, Modifier.size(18.dp))
-            }
-        }
-        Spacer(Modifier.height(13.dp))
-        HorizontalDivider(color = MaterialTheme.colorScheme.secondary.copy(alpha = .55f))
+        Spacer(Modifier.height(10.dp))
+        Dashboard(reviews,onInsights)
       } }
       item(key = "actions", span = { GridItemSpan(maxLineSpan) }) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            ReviewAction(Modifier.weight(1f), "Discover Similar", "Find strains like what you enjoy", Icons.Default.Explore, Color(0xFF68BC91), onDiscover)
-            ReviewAction(Modifier.weight(1f), "Add Review", "Record your experience", Icons.Default.Add, Color(0xFFC3A46D), onAdd)
+            ReviewAction(Modifier.weight(1f), "Discover Similar", "Compare profiles", Icons.Default.Explore, Color(0xFF68BC91), onDiscover)
+            ReviewAction(Modifier.weight(1f), "Add Review", "Log a batch", Icons.Default.Add, Color(0xFFC3A46D), onAdd)
         }
       }
       item(key = "controls", span = { GridItemSpan(maxLineSpan) }) { Column {
-        OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), placeholder = { Text("Search strains, effects or terpenes") }, leadingIcon = { Icon(Icons.Default.Search, null) }, singleLine = true)
+        OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), placeholder = { Text("Search reviews, batches or terpenes") }, leadingIcon = { Icon(Icons.Default.Search, null) }, singleLine = true)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedButton(onClick = { favouritesOnly = !favouritesOnly }, contentPadding = PaddingValues(horizontal = 8.dp), border = BorderStroke(1.dp, if (favouritesOnly) Color(0xFF76BD98) else MaterialTheme.colorScheme.outline), modifier = Modifier.widthIn(min = 100.dp)) { Icon(if (favouritesOnly) Icons.Default.Favorite else Icons.Default.FavoriteBorder, null, modifier = Modifier.size(18.dp), tint = Color(0xFF82C5A3)); Spacer(Modifier.width(4.dp)); Text("Favourites", fontSize = 12.sp, maxLines = 1) }
             Box(Modifier.weight(1f)) {
                 OutlinedButton(onClick = { sortOpen = true }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 7.dp)) { Icon(Icons.Default.Sort, null, modifier = Modifier.size(17.dp)); Spacer(Modifier.width(4.dp)); Text("Sort: $sort", modifier = Modifier.weight(1f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis); Icon(Icons.Default.ArrowDropDown, null, modifier = Modifier.size(18.dp)) }
-                DropdownMenu(sortOpen, { sortOpen = false }) { listOf("Newest", "Oldest", "Highest rating", "Lowest rating", "Name A–Z", "Cultivator", "Highest THC", "Highest CBD", "Dominant terpene").forEach { option -> DropdownMenuItem({ Text(option) }, { sort = option; sortOpen = false }) } }
+                DropdownMenu(sortOpen, { sortOpen = false }) { listOf("Newest", "Oldest", "Highest rating", "Lowest rating", "Name A–Z", "Cultivator", "Highest THC", "Highest CBD", "Lowest £/g", "First terpene").forEach { option -> DropdownMenuItem({ Text(option) }, { sort = option; sortOpen = false }) } }
             }
             Box {
                 OutlinedIconButton(onClick = { viewOpen = true }) { Icon(Icons.Default.ViewList, "View: ${view.label}") }
@@ -522,10 +515,10 @@ private fun MedLeafAppContent(appTheme: AppTheme, onThemeChange: (AppTheme) -> U
 }
 
 @Composable private fun ReviewAction(modifier: Modifier, title: String, subtitle: String, icon: androidx.compose.ui.graphics.vector.ImageVector, accent: Color, onClick: () -> Unit) {
-    ElevatedCard(onClick = onClick, modifier = modifier.height(78.dp), shape = RoundedCornerShape(14.dp), colors = CardDefaults.elevatedCardColors(containerColor = accent.copy(alpha = .13f))) {
-        Row(Modifier.fillMaxSize().padding(horizontal = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+    ElevatedCard(onClick = onClick, modifier = modifier.heightIn(min = 72.dp), shape = RoundedCornerShape(14.dp), colors = CardDefaults.elevatedCardColors(containerColor = accent.copy(alpha = .13f))) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 9.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(icon, null, tint = accent, modifier = Modifier.size(20.dp)); Spacer(Modifier.width(5.dp))
-            Column(Modifier.weight(1f)) { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 11.sp, fontWeight = FontWeight.SemiBold); Text(subtitle, maxLines = 2, fontSize = 9.sp, lineHeight = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            Column(Modifier.weight(1f)) { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 11.sp, fontWeight = FontWeight.SemiBold); Text(subtitle, maxLines = 3, fontSize = 12.sp, lineHeight = 15.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             Icon(Icons.Default.ChevronRight, null, tint = accent, modifier = Modifier.size(12.dp))
         }
     }
@@ -565,7 +558,14 @@ private fun MedLeafAppContent(appTheme: AppTheme, onThemeChange: (AppTheme) -> U
     ElevatedCard(Modifier.fillMaxWidth().clickable { onOpen(review.id) }.animateContentSize(), shape = RoundedCornerShape(16.dp)) { Column {
         Box(Modifier.fillMaxWidth()) {
             if (review.photos().isNotEmpty()) Image(rememberAsyncImagePainter(review.photos().first()), null, Modifier.fillMaxWidth().height(if (compact) 110.dp else 180.dp), contentScale = ContentScale.Crop)
-            else Box(Modifier.fillMaxWidth().height(if (compact) 110.dp else 142.dp).background(Brush.linearGradient(listOf(MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.surfaceVariant))), contentAlignment = Alignment.Center) { Image(painterResource(R.drawable.terpfolio_leaf), contentDescription = "Cannabis leaf", modifier = Modifier.size(if (compact) 70.dp else 126.dp), contentScale = ContentScale.Fit) }
+            else {
+                val names = review.reportedTerpNames()
+                val tint = names.firstOrNull()?.let { noteFor(it)?.tint } ?: Color(0xff88dfc2)
+                Box(Modifier.fillMaxWidth().height(if(compact) 125.dp else 144.dp).background(Brush.linearGradient(listOf(Color(0xff07181c),androidx.compose.ui.graphics.lerp(Color(0xff10252c),tint,.22f))))){
+                    Rosette(review.strainName,tint,Modifier.align(Alignment.CenterStart).size(if(compact) 114.dp else 144.dp))
+                    if(!compact) Text(names.mapNotNull { noteFor(it)?.scent?.substringBefore(" ·") }.distinct().take(3).joinToString("  ·  "),Modifier.align(Alignment.CenterEnd).fillMaxWidth(.52f).padding(end=10.dp),color=tint,fontWeight=FontWeight.SemiBold)
+                }
+            }
             Box(Modifier.fillMaxWidth().align(Alignment.BottomCenter).height(if (compact) 34.dp else 58.dp).background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .6f)))))
             Surface(Modifier.align(Alignment.TopEnd).padding(if (compact) 5.dp else 12.dp), shape = RoundedCornerShape(50), color = scoreTone(review.overallRating)) { Text("★ ${review.overallRating}/10", Modifier.padding(horizontal = 9.dp, vertical = 5.dp), color = Color.White, fontWeight = FontWeight.Bold, fontSize = if (compact) 11.sp else 14.sp) }
         }
@@ -577,11 +577,14 @@ private fun MedLeafAppContent(appTheme: AppTheme, onThemeChange: (AppTheme) -> U
                 Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
                     review.reportedTerpNames().forEachIndexed { index, name ->
                         if (index > 0) Text("  •  ", color = Color(0xFFD0AE70))
-                        Text(name, Modifier.clickable { onTerp(name) }, style = MaterialTheme.typography.bodySmall, color = Color(0xFFD0AE70), maxLines = 1)
+                        Text(name, Modifier.clickable { onTerp(name) }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary, maxLines = 1)
                     }
                 }
             }
-            if (!compact) { HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant); Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text(DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(review.reviewDate)), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant); if (review.helpedSymptoms.isNotBlank()) Text("Helped: ${review.helpedSymptoms}", Modifier.widthIn(max = 190.dp), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall) } }
+            if (!compact) {
+                ScoreBands(review)
+                review.unitCost()?.let { Text("£%.2f / g".format(java.util.Locale.UK,it),fontWeight=FontWeight.SemiBold,color=MaterialTheme.colorScheme.secondary) }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant); Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text(DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(review.reviewDate)), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant); if (review.helpedSymptoms.isNotBlank()) Text("Helped: ${review.helpedSymptoms}", Modifier.widthIn(max = 190.dp), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall) } }
         }
     } }
 }
@@ -952,7 +955,7 @@ private data class ReviewRating(val label: String, val score: Int, val iconResou
     val product = CatalogueSearch.exact(catalogue, r.strainName, r.brand, r.cultivator)?.takeUnless { it.isCustom }
     val builtIn = StrainReferences.exact(r.strainName)
     val genetics = product?.genetics?.takeIf(String::isNotBlank) ?: builtIn?.genetics.orEmpty()
-    val reportedTerpenes = product?.terpeneList()?.takeIf { it.isNotEmpty() } ?: builtIn?.commonTerpenes.orEmpty()
+    val reportedTerpenes = r.savedNames().takeIf { it.isNotEmpty() } ?: product?.terpeneList()?.takeIf { it.isNotEmpty() } ?: builtIn?.commonTerpenes.orEmpty()
     val reportedAromas = builtIn?.reportedAromas.orEmpty()
     val reportedFlavours = product?.flavourList()?.takeIf { it.isNotEmpty() } ?: builtIn?.flavours.orEmpty()
     val hasStrainReference = genetics.isNotBlank() || reportedTerpenes.isNotEmpty()
@@ -1016,7 +1019,7 @@ private data class ReviewRating(val label: String, val score: Int, val iconResou
 }
 
 @OptIn(ExperimentalLayoutApi::class)
-@Composable private fun GeneticsScreen(vm: JournalViewModel, onOpenReview: (Long) -> Unit) {
+@Composable private fun GeneticsScreen(vm: JournalViewModel, onTerp: (String) -> Unit, onOpenReview: (Long) -> Unit) {
     val reviews by vm.reviews.collectAsStateWithLifecycle()
     val catalogue by vm.catalogue.collectAsStateWithLifecycle()
     var query by remember { mutableStateOf("") }
@@ -1028,7 +1031,10 @@ private data class ReviewRating(val label: String, val score: Int, val iconResou
         item { Text("Product catalogue", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold); Text("Search products, cultivars, brands, genetics, aliases or product codes", color = MaterialTheme.colorScheme.onSurfaceVariant) }
         item { OutlinedTextField(query, { query = it; selected = CatalogueSearch.exact(catalogue, it) }, Modifier.fillMaxWidth(), placeholder = { Text("Try King Sherb or Green Karat") }, leadingIcon = { Icon(Icons.Default.Search, null) }, singleLine = true) }
         if (selected == null) {
-            if (query.isBlank()) item { EmptyState("Explore UK products", "${catalogue.size} products are available offline. Search by prescribed product, cultivar or company.") }
+            if (query.isBlank()) item {
+                Text("${catalogue.size} offline entries",color=MaterialTheme.colorScheme.secondary)
+                AromaGuide(onTerp)
+            }
             else if (matches.isEmpty() && vm.onlineCatalogueSearching && vm.onlineCatalogueQuery.equals(query.trim(), true)) item { Row(Modifier.fillMaxWidth().padding(20.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)); Text("Searching the UK catalogue…") } }
             else if (matches.isEmpty() && vm.onlineCatalogueError != null && vm.onlineCatalogueQuery.equals(query.trim(), true)) item { EmptyState("Online catalogue unavailable", "Offline results remain available. You can still review the product manually and Terpfolio will remember it locally.") }
             else if (matches.isEmpty() && vm.onlineCatalogueCompleted && vm.onlineCatalogueQuery.equals(query.trim(), true)) item { EmptyState("No catalogue match", "You can still review it manually. Terpfolio will remember it locally after you save the review.") }
@@ -1041,8 +1047,8 @@ private data class ReviewRating(val label: String, val score: Int, val iconResou
                 Detail("Genetics", product.genetics)
                 Detail("Product code", product.productCode)
                 HorizontalDivider()
-                Text("Commonly reported terpenes", fontWeight = FontWeight.Bold)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) { product.terpeneList().forEach { terpene -> SuggestionChip({}, { Text(terpene) }) } }
+                Text(if (product.terpeneList().isEmpty()) "No terpene data listed" else "Reported terpenes · tap to explore", fontWeight = FontWeight.Bold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) { product.terpeneList().forEach { terpene -> SuggestionChip({ onTerp(terpene) }, { Text(terpene) }) } }
                 if (product.flavourList().isNotEmpty()) { Text("Reference flavour profile", fontWeight = FontWeight.Bold); Text(product.flavourList().joinToString(" • ")) }
                 Text("Source: ${product.sourceName}${if (product.lastVerified.isNotBlank()) " · verified ${product.lastVerified}" else ""}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
                 Text("Reference information can vary by producer, phenotype and batch. Always use your dispensing label for medicine strength.", style = MaterialTheme.typography.bodySmall)
@@ -1100,6 +1106,8 @@ private data class ReviewRating(val label: String, val score: Int, val iconResou
     val names = reviews.flatMap(Review::reportedTerpNames).distinctBy(String::lowercase).sortedWith(compareByDescending<String> { terpReviews(reviews, it).size }.thenBy { it })
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(bottom = 32.dp)) {
         item { Row(verticalAlignment = Alignment.CenterVertically) { IconButton(onBack) { Icon(Icons.Default.ArrowBack, "Back") }; Text("Your Terp Profile", style = MaterialTheme.typography.headlineSmall) } }
+        item { AromaGuide(onTerp) }
+        item { Text(remember(reviews) { profileHeadline(reviews) },style=MaterialTheme.typography.titleMedium) }
         item { Text("Based on reported strain profiles and the effects you personally recorded. A shared terpene does not mean a strain will work the same way for you.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
         if (names.isEmpty()) item { EmptyState("No reference patterns yet", "More recognised strains are needed before Terpfolio can compare reported profiles.") }
         items(names, key = { it.lowercase() }) { name ->
@@ -1118,13 +1126,14 @@ private data class ReviewRating(val label: String, val score: Int, val iconResou
 @Composable private fun TerpeneSheet(reviews: List<Review>, name: String, onReview: (Long) -> Unit) {
     val matched = terpReviews(reviews, name)
     val effects = matched.flatMap { it.effects.split(",") }.map(String::trim).filter(String::isNotBlank).groupingBy(String::lowercase).eachCount().entries.sortedByDescending { it.value }.take(4)
-    val catalogue = StrainReferences.all().filter { reference -> reference.commonTerpenes.any { it.equals(name, true) } }
+    val catalogue = remember(name) { bundledReportedProducts.filter { product -> product.terpeneList().any { it.equals(name, true) } } }
     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 560.dp).padding(horizontal = 18.dp), verticalArrangement = Arrangement.spacedBy(13.dp), contentPadding = PaddingValues(bottom = 32.dp)) {
         item { Row(verticalAlignment = Alignment.CenterVertically) { Image(painterResource(R.drawable.terpfolio_leaf), null, Modifier.size(29.dp)); Spacer(Modifier.width(9.dp)); Text(name, style = MaterialTheme.typography.headlineSmall) } }
+        item { AromaDetail(name) }
         item { Text("YOUR RECORDS", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.tertiary) }
         item { Text("${matched.size} ${if (matched.size == 1) "review" else "reviews"} ${if (matched.isEmpty()) "so far" else "· average personal rating ${"%.1f".format(matched.map { it.overallRating }.average())}/10"}", style = MaterialTheme.typography.titleMedium) }
         if (effects.isNotEmpty()) item { Text("Effects you wrote down in these reviews: ${effects.joinToString(" · ") { "${it.key} (${it.value})" }}", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        if (catalogue.isNotEmpty()) item { Text("IN THE CATALOGUE", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.tertiary); Text("Listed for ${catalogue.size} reference strains, including ${catalogue.take(3).joinToString(" · ") { it.name }}.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        if (catalogue.isNotEmpty()) item { Text("IN THE CATALOGUE", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.tertiary); Text("Listed for ${catalogue.size} offline entries, including ${catalogue.take(3).joinToString(" · ") { it.productName }}.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
         item { Text("These are correlations in your notes, not effects caused by this terpene or predictions about a new strain.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         items(matched, key = { it.id }) { review -> ElevatedCard(onClick = { onReview(review.id) }, modifier = Modifier.fillMaxWidth()) { Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) { Text(review.strainName, Modifier.weight(1f), fontWeight = FontWeight.SemiBold); Text("★ ${review.overallRating}/10", color = MaterialTheme.colorScheme.secondary) } } }
     }
@@ -1200,3 +1209,4 @@ private fun reviewsCsv(reviews: List<Review>): String {
     }
 }
 @Composable private fun EmptyState(title:String, body:String) { Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment=Alignment.Center) { Column(horizontalAlignment=Alignment.CenterHorizontally) { Icon(Icons.Default.Spa, null, Modifier.size(54.dp), tint=MaterialTheme.colorScheme.primary); Spacer(Modifier.height(12.dp)); Text(title, style=MaterialTheme.typography.titleMedium, fontWeight=FontWeight.Bold); Text(body, color=MaterialTheme.colorScheme.onSurfaceVariant) } } }
+
