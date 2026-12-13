@@ -67,7 +67,7 @@ internal fun Review.matchesQuery(query:String, notes:List<String>):Boolean {
         drawContext.canvas.save()
         drawContext.canvas.translate(center.x,center.y)
         drawContext.canvas.scale(radius,radius)
-        paths.forEachIndexed { i,p -> drawPath(lerp(tint,Color.White,i/52f).copy(alpha=.88f-i*.018f),p,style=Stroke(.006f)) }
+        paths.forEachIndexed { i,p -> drawPath(p,lerp(tint,Color.White,i/52f).copy(alpha=.88f-i*.018f),p,style=Stroke(.006f)) }
         drawContext.canvas.restore()
         drawCircle(tint,radius*.044f)
     }
